@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DexMate
+Comment=Glucose widget for Dexcom Share and Nightscout
+Exec=dexmate
+Icon=dexmate
+Terminal=false
+Categories=Utility;
