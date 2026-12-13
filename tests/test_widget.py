@@ -4,8 +4,12 @@ import ctypes
 import datetime
 import json
 import os
+import sys
 import time
+import tkinter as tk
 from ctypes import wintypes
+
+import pytest
 
 from conftest import dexmate
 from dexmate_view import FG, HIGH, LOW
@@ -149,6 +153,11 @@ def test_note_with_fresh_reading_does_not_warn(make_app):
     assert app.view.item_color("age") == HIGH
 
 
+WINDOWS = sys.platform == "win32"  # Tk reports -topmost back only there
+windows_only = pytest.mark.skipif(not WINDOWS, reason="uses the Windows window APIs")
+
+
+@windows_only
 def test_no_title_bar_window_flashes_at_startup(make_app, monkeypatch):
     seen = []
 
@@ -169,11 +178,13 @@ def test_pin_from_menu_without_settings_window(make_app):
     app = make_app({"data_source": "Nightscout"})
     i = menu_index(app, "Pin on Top")
     app.view.menu.invoke(i)
-    assert int(app.root.wm_attributes("-topmost")) == 1
-    assert app.pin_var.get() is True
+    assert app.is_pinned is True and app.pin_var.get() is True
+    if WINDOWS:
+        assert int(app.root.wm_attributes("-topmost")) == 1
     app.view.menu.invoke(i)
-    assert int(app.root.wm_attributes("-topmost")) == 0
-    assert app.pin_var.get() is False
+    assert app.is_pinned is False and app.pin_var.get() is False
+    if WINDOWS:
+        assert int(app.root.wm_attributes("-topmost")) == 0
 
 
 def test_prediction_disabled_hides_pred(make_app):
@@ -189,6 +200,7 @@ def test_prediction_disabled_hides_pred(make_app):
     assert app.view.item_text("time").startswith("at ")
 
 
+@windows_only
 def test_offscreen_position_clamped(make_app):
     app = make_app({"data_source": "Nightscout",
                     "last_position": {"x": 9000, "y": 9000, "is_pinned": False}}, show=True)
@@ -211,11 +223,35 @@ def test_pin_choice_survives_restart(make_app):
     assert app.pin_var.get() is True
     app.view.menu.invoke(menu_index(app, "Pin on Top"))              # unpin from the menu
     app = make_app()                                                 # restart, same data folder
-    assert int(app.root.wm_attributes("-topmost")) == 0
+    assert app.pin_var.get() is False
+    if WINDOWS:
+        assert int(app.root.wm_attributes("-topmost")) == 0
     app.view.menu.invoke(menu_index(app, "Pin on Top"))              # pin from the menu
     app = make_app()
-    assert int(app.root.wm_attributes("-topmost")) == 1
     assert app.pin_var.get() is True
+    if WINDOWS:
+        assert int(app.root.wm_attributes("-topmost")) == 1
+
+
+def test_pin_kept_where_topmost_is_not_reported_back(make_app, tmp_path, monkeypatch):
+    """X11 never reports -topmost back for a borderless window (always 0):
+    the pin choice must still survive a restart and a Settings save."""
+    real = tk.Wm.wm_attributes
+
+    def x11_like(self, *args, **kwargs):
+        if args == ("-topmost",):
+            return 0
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(tk.Wm, "wm_attributes", x11_like)
+    app = make_app({"data_source": "Nightscout"})
+    app.view.menu.invoke(menu_index(app, "Pin on Top"))  # pin
+    app = make_app()                                     # restart, same data folder
+    assert app.pin_var.get() is True
+    app.open_settings()
+    app.save_settings()                                  # Save in Settings keeps it
+    assert app.is_pinned is True
+    assert saved_settings(tmp_path)["is_pinned"] is True
 
 
 def test_dragged_position_is_saved(make_app, tmp_path):

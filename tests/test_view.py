@@ -1,4 +1,5 @@
 """Task 3: the drawn compact widget."""
+import sys
 import tkinter as tk
 
 import pytest
@@ -138,4 +139,5 @@ def test_builds_where_tk_has_no_transparent_colour(win, monkeypatch):
 def test_borderless(win):
     make(win)
     assert win.overrideredirect()
-    assert str(win.wm_attributes("-transparentcolor")) == KEY
+    if sys.platform == "win32":  # only Windows Tk has a transparent colour
+        assert str(win.wm_attributes("-transparentcolor")) == KEY

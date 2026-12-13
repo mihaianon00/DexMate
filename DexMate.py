@@ -323,8 +323,8 @@ class GlucoseWidget:
         # Check if credentials are already saved, if not, show the login window
         self.check_saved_credentials()
 
-        # Pin state follows what load_last_position applied to the window
-        self.is_pinned = bool(int(self.root.wm_attributes("-topmost")))
+        # Pin state is what load_last_position applied; never read it back from the
+        # window: X11 does not report -topmost for a borderless window (always 0)
         self.pin_var.set(self.is_pinned)
         self.update_time_label()
         if not self._start_hidden:
@@ -895,7 +895,6 @@ class GlucoseWidget:
                 self.target_range = (new_min, new_max)
                 self.opacity = new_opacity
                 self.root.attributes('-alpha', self.opacity)  # Apply the new opacity
-                self.is_pinned = bool(int(self.root.wm_attributes("-topmost")))
 
                 # Update prediction enabled state (history is kept when disabling)
                 self.prediction_enabled = self.prediction_var.get()
