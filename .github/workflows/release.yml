@@ -1,0 +1,116 @@
+name: Release
+
+# A tag v<version> builds the installers and creates a *draft* release with them.
+# Run by hand (workflow_dispatch) to build and test without making a release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PYTHON_VERSION: '3.12'
+  PYINSTALLER_VERSION: '6.22.3'
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Read VERSION from DexMate.py (and check it matches the tag)
+        run: |
+          version=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' DexMate.py)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "${GITHUB_REF_NAME#v}" != "$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match VERSION $version in DexMate.py"
+            exit 1
+          fi
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install -r requirements.txt pytest pyinstaller==${{ env.PYINSTALLER_VERSION }}
+      - run: python -m pytest -q
+      - run: python packaging/build.py
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build installers
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc /Q "/DAppVersion=$env:VERSION" "/DSourceDir=$PWD\dist\DexMate" packaging\windows\dexmate.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $iscc /Q /DTestBuild "/DAppVersion=$env:VERSION" "/DSourceDir=$PWD\dist\DexMate" packaging\windows\dexmate.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/DexMate-Setup-${{ env.VERSION }}-windows.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-test
+          path: dist/DexMate-Setup-${{ env.VERSION }}-windows-test.exe
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    runs-on: ubuntu-22.04  # oldest supported: the build runs on newer glibc too
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
+      - run: pip install -r requirements.txt pytest pyinstaller==${{ env.PYINSTALLER_VERSION }}
+      - run: xvfb-run -a python -m pytest -q
+      - run: python packaging/build.py
+      - run: bash packaging/linux/build-deb.sh "$VERSION"
+      - run: bash packaging/linux/build-appimage.sh "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/dexmate_${{ env.VERSION }}_linux_amd64.deb
+            dist/DexMate-${{ env.VERSION }}-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [version, windows, linux]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: out
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: out
+      - name: Create draft release
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft \
+            --title "DexMate $VERSION" \
+            --notes-file packaging/release-notes.md \
+            "out/DexMate-Setup-$VERSION-windows.exe" \
+            "out/dexmate_${VERSION}_linux_amd64.deb" \
+            "out/DexMate-$VERSION-linux-x86_64.AppImage"
