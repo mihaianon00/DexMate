@@ -6,8 +6,8 @@ from conftest import dexmate
 ORIGINAL_CHECK = dexmate.GlucoseWidget.check_for_updates  # make_app stubs it out
 
 FORK_LATEST = "https://api.github.com/repos/mihaianon00/DexMate/releases/latest"
-RELEASE_FILES = ["DexMate-Setup-2.2.0-windows.exe", "dexmate_2.2.0_linux_amd64.deb",
-                 "DexMate-2.2.0-linux-x86_64.AppImage"]
+RELEASE_FILES = ["DexMate-2.3.0-android.apk", "DexMate-Setup-2.3.0-windows.exe", "dexmate_2.3.0_linux_amd64.deb",
+                 "DexMate-2.3.0-linux-x86_64.AppImage"]
 
 
 class _Response:
@@ -32,7 +32,7 @@ class _InlineThread:
 @pytest.fixture
 def run_check(make_app, monkeypatch):
     """run_check(platform, tag, files) -> (asked_url, [(version, url)] offered)."""
-    def run(platform_name, tag="v2.2.0", files=RELEASE_FILES):
+    def run(platform_name, tag="v2.3.0", files=RELEASE_FILES):
         app = make_app()
         asked, offered = [], []
         release = {"tag_name": tag,
@@ -58,7 +58,7 @@ def test_update_check_asks_the_fork(run_check):
 
 def test_update_offers_installer_on_windows(run_check):
     _, offered = run_check("windows")
-    assert offered == [("2.2.0", "u/DexMate-Setup-2.2.0-windows.exe")]
+    assert offered == [("2.3.0", "u/DexMate-Setup-2.3.0-windows.exe")]
 
 
 def test_update_offers_linux_package_on_linux(run_check):
@@ -68,16 +68,16 @@ def test_update_offers_linux_package_on_linux(run_check):
 
 
 def test_update_offers_appimage_named_without_linux(run_check):
-    _, offered = run_check("linux", files=["DexMate-2.2.0-x86_64.AppImage"])
-    assert offered == [("2.2.0", "u/DexMate-2.2.0-x86_64.AppImage")]
+    _, offered = run_check("linux", files=["DexMate-2.3.0-x86_64.AppImage"])
+    assert offered == [("2.3.0", "u/DexMate-2.3.0-x86_64.AppImage")]
 
 
 def test_no_update_for_same_version(run_check):
-    _, offered = run_check("windows", tag="v2.1.0")
+    _, offered = run_check("windows", tag="v2.2.0")
     assert offered == []
 
 
-LINUX_FILES = ["dexmate_2.2.0_linux_amd64.deb", "DexMate-2.2.0-linux-x86_64.AppImage"]
+LINUX_FILES = ["dexmate_2.3.0_linux_amd64.deb", "DexMate-2.3.0-linux-x86_64.AppImage"]
 
 
 @pytest.mark.parametrize("files", [LINUX_FILES, LINUX_FILES[::-1]])
@@ -85,11 +85,11 @@ def test_appimage_user_is_offered_the_appimage(run_check, monkeypatch, files):
     # The AppImage runtime sets APPIMAGE; GitHub lists assets in no fixed order
     monkeypatch.setenv("APPIMAGE", "/home/u/DexMate-2.1.0-linux-x86_64.AppImage")
     _, offered = run_check("linux", files=files)
-    assert offered == [("2.2.0", "u/DexMate-2.2.0-linux-x86_64.AppImage")]
+    assert offered == [("2.3.0", "u/DexMate-2.3.0-linux-x86_64.AppImage")]
 
 
 @pytest.mark.parametrize("files", [LINUX_FILES, LINUX_FILES[::-1]])
 def test_deb_user_is_offered_the_deb(run_check, monkeypatch, files):
     monkeypatch.delenv("APPIMAGE", raising=False)
     _, offered = run_check("linux", files=files)
-    assert offered == [("2.2.0", "u/dexmate_2.2.0_linux_amd64.deb")]
+    assert offered == [("2.3.0", "u/dexmate_2.3.0_linux_amd64.deb")]

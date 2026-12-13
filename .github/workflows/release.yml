@@ -1,6 +1,6 @@
 name: Release
 
-# A tag v<version> builds the installers and creates a *draft* release with them.
+# A tag v<version> builds the installers and the Android TV APK and creates a *draft* release with them.
 # Run by hand (workflow_dispatch) to build and test without making a release.
 on:
   push:
@@ -98,9 +98,51 @@ jobs:
             dist/DexMate-${{ env.VERSION }}-linux-x86_64.AppImage
           if-no-files-found: error
 
+  android:
+    needs: version
+    runs-on: ubuntu-latest  # has the Android SDK preinstalled
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: ./android/gradlew -p android --no-daemon testDebugUnitTest
+      - name: Build the Android TV APK (signed when the signing secrets are available)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          DEXMATE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          DEXMATE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          DEXMATE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            export DEXMATE_KEYSTORE="$RUNNER_TEMP/release.p12"
+          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            echo "::error::Android signing secrets are missing: a released APK must be signed"
+            exit 1
+          fi
+          ./android/gradlew -p android --no-daemon assembleRelease
+          rm -f "$RUNNER_TEMP/release.p12"
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/*.apk "dist/DexMate-$VERSION-android.apk"
+          if [[ -n "${DEXMATE_KEYSTORE:-}" ]]; then
+            apksigner="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner"
+            "$apksigner" verify --print-certs "dist/DexMate-$VERSION-android.apk" | grep "CN=DexMate" > /dev/null  # not -q: an early exit would break the pipe
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/DexMate-${{ env.VERSION }}-android.apk
+          if-no-files-found: error
+
   release:
     if: github.ref_type == 'tag'
-    needs: [version, windows, linux]
+    needs: [version, windows, linux, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -119,6 +161,10 @@ jobs:
         with:
           name: linux
           path: out
+      - uses: actions/download-artifact@v4
+        with:
+          name: android
+          path: out
       - name: Create draft release
         run: |
           gh release create "$GITHUB_REF_NAME" --draft \
@@ -126,4 +172,5 @@ jobs:
             --notes-file packaging/release-notes.md \
             "out/DexMate-Setup-$VERSION-windows.exe" \
             "out/dexmate_${VERSION}_linux_amd64.deb" \
-            "out/DexMate-$VERSION-linux-x86_64.AppImage"
+            "out/DexMate-$VERSION-linux-x86_64.AppImage" \
+            "out/DexMate-$VERSION-android.apk"

@@ -1,5 +1,5 @@
 ; Windows installer for DexMate (Inno Setup 6).
-; Build: iscc /DAppVersion=2.1.0 /DSourceDir=<repo>\dist\DexMate packaging\windows\dexmate.iss
+; Build: iscc /DAppVersion=2.2.0 /DSourceDir=<repo>\dist\DexMate packaging\windows\dexmate.iss
 ; Add /DTestBuild for a side-by-side test installer (own AppId, folder and shortcuts) that never
 ; touches a real install. It still uses the same DexMateData folder unless DEXMATE_DATA_PATH is set.
 

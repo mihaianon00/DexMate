@@ -24,6 +24,28 @@ android {
         versionName = dexmateVersion
     }
 
+    // Release signing from the environment (CI secrets); without it the release APK is left unsigned
+    val keystore = System.getenv("DEXMATE_KEYSTORE")
+    if (keystore != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystore)
+                storePassword = System.getenv("DEXMATE_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("DEXMATE_KEY_ALIAS")
+                keyPassword = System.getenv("DEXMATE_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            if (keystore != null) signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

@@ -15,8 +15,19 @@ Ready-to-install builds are on the [Releases page](https://github.com/mihaianon0
 | Windows 10/11 (64-bit) | `DexMate-Setup-<version>-windows.exe` | Run it; no administrator rights needed. The installer is not code-signed, so Windows may show "Windows protected your PC": click **More info → Run anyway**. It can start DexMate when you sign in, and it upgrades an existing DexMate install. |
 | Ubuntu / Debian (64-bit) | `dexmate_<version>_linux_amd64.deb` | Double-click it, or `sudo apt install ./dexmate_<version>_linux_amd64.deb`. DexMate then appears in the app menu. |
 | Other Linux (64-bit) | `DexMate-<version>-linux-x86_64.AppImage` | `chmod +x` the file, then run it. Nothing to install. |
+| Google TV / Android TV (e.g. Chromecast with Google TV) | `DexMate-<version>-android.apk` | See [Google TV](#google-tv) below. |
 
-Android is not supported yet: the app is built with Tkinter, which does not run on Android; a separate Android app is planned.
+#### Google TV
+
+A separate small app (in `android/`) shows the same box in a corner of the TV, on top of whatever is playing (Netflix, YouTube, Stremio, …), and shows a "Glicemie scăzută / ridicată" banner with a short beep when a new reading is out of range. It reads Nightscout only (an `https://` address), starts with the TV and polls every 30 s. Its screens are in Romanian.
+
+1. On the TV: **Settings → System → About**, click **Android TV OS build** 7 times; then in **Settings → System → Developer options** turn on **USB debugging** (or **Wireless debugging**).
+2. Install the APK: with the "Downloader" app on the TV (open the APK link from the Releases page), or from a computer with [adb](https://developer.android.com/tools/releases/platform-tools): `adb connect <TV-IP>` (for wireless debugging pair first: `adb pair <IP>:<port> <code>`), then `adb install DexMate-<version>-android.apk`.
+3. Once, from the computer, allow it to draw over other apps (Google TV has no menu for this):
+   `adb shell appops set io.github.mihaianon00.dexmate SYSTEM_ALERT_WINDOW allow`
+4. Open **DexMate** on the TV, enter the Nightscout address (the API secret is optional) and press **Salvează**. Corner, size, unit, target range, sound and prediction are on the same screen; **Amână alertele** snoozes the banners.
+
+Other Android devices (phones) are not supported: the app is made for a TV screen and remote.
 
 Settings, history and the saved login are kept in the `DexMateData` folder in your home folder; upgrading or uninstalling does not remove them. The app checks this fork for newer releases.
 
@@ -44,12 +55,20 @@ python DexMate.py
 ```bash
 pip install pyinstaller
 python packaging/build.py                          # the app, in dist/DexMate
-packaging/linux/build-deb.sh 2.1.0                 # Linux: .deb from dist/DexMate
-packaging/linux/build-appimage.sh 2.1.0            # Linux: AppImage from dist/DexMate
-iscc /DAppVersion=2.1.0 /DSourceDir=%CD%\dist\DexMate packaging\windows\dexmate.iss   # Windows installer (Inno Setup 6)
+packaging/linux/build-deb.sh 2.2.0                 # Linux: .deb from dist/DexMate
+packaging/linux/build-appimage.sh 2.2.0            # Linux: AppImage from dist/DexMate
+iscc /DAppVersion=2.2.0 /DSourceDir=%CD%\dist\DexMate packaging\windows\dexmate.iss   # Windows installer (Inno Setup 6)
 ```
 
-Pushing a tag `v<version>` (matching `VERSION` in `DexMate.py`) makes GitHub Actions test and build all three and create a draft release.
+Google TV app (JDK 17 and the Android SDK; `versionName` comes from `VERSION` in `DexMate.py`):
+
+```bash
+cd android
+./gradlew assembleDebug          # android/app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleRelease        # signed when DEXMATE_KEYSTORE, DEXMATE_KEYSTORE_PASSWORD, DEXMATE_KEY_ALIAS, DEXMATE_KEY_PASSWORD are set
+```
+
+Pushing a tag `v<version>` (matching `VERSION` in `DexMate.py`) makes GitHub Actions test and build all four and create a draft release. The APK is signed with the key in the repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`; every update must use that same key.
 
 ### Tests
 

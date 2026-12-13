@@ -162,7 +162,7 @@ logging.info("Logging system initialized successfully")
 logging.info(f"Application support directory: {app_support_dir}")
 
 # Current app version - update this with each release
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 # GitHub API URL for checking latest release
 UPDATE_CHECK_URL = "https://api.github.com/repos/mihaianon00/DexMate/releases/latest"
 

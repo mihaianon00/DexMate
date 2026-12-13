@@ -162,7 +162,7 @@ class OverlayService : Service() {
             }
             is FetchResult.Failed -> {
                 lastPollFailed = true
-                Log.w(TAG, "Nightscout fetch failed: ${result.error::class.simpleName}")
+                Log.w(TAG, "Nightscout fetch failed: ${result.error}")  // data-object names survive R8
                 StatusBus.set(statusText(result.error))
             }
         }
