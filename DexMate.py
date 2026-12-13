@@ -512,16 +512,21 @@ class GlucoseWidget:
         
         decrypted = fernet.decrypt(encrypted_credentials)
         
-        # Remove random padding
-        try:
-            # Find first valid JSON character
-            start_index = next(i for i, byte in enumerate(decrypted) 
-                             if chr(byte) in '{["')
-            credential_data = decrypted[start_index:]
-        except (StopIteration, ValueError):
+        # Remove the random padding. It is random bytes, so it can itself hold a
+        # '{': the JSON starts at the first '{' from which the rest parses whole
+        credentials = None
+        for start_index, byte in enumerate(decrypted):
+            if byte != ord('{'):
+                continue
+            try:
+                candidate = json.loads(decrypted[start_index:].decode())
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(candidate, dict):
+                credentials = candidate
+                break
+        if credentials is None:
             raise ValueError("Invalid credential format")
-        
-        credentials = json.loads(credential_data.decode())
         
         # Validate timestamp
         cred_time = datetime.datetime.fromisoformat(credentials['timestamp'])
