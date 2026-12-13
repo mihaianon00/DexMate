@@ -6,11 +6,14 @@ data class Point(val timeMs: Long, val mgdl: Double)
 private const val MAX_POINTS = 6
 private const val MAX_GAP_MS = 15 * 60_000L
 private const val HORIZON_MIN = 15.0
+/** Desktop discards predictions outside 2–25 mmol/L (36–450 mg/dL). */
+private val PLAUSIBLE_MGDL = 36.0..450.0
 
 /**
  * Glucose 15 minutes after the newest reading, in mg/dL, or null when it cannot be computed.
  * Port of DexMate.py predict_glucose: an ordinary least-squares line through the newest run of
- * readings (at most 6) with no gap over 15 minutes; at least 3 readings are needed.
+ * readings (at most 6) with no gap over 15 minutes; at least 3 readings are needed. Implausible
+ * results (outside 36–450 mg/dL) are discarded, as on desktop.
  */
 fun predict15(points: List<Point>): Double? {
     val newest = points.sortedBy { it.timeMs }.takeLast(MAX_POINTS)
@@ -31,5 +34,5 @@ fun predict15(points: List<Point>): Double? {
     val sxy = xs.indices.sumOf { (xs[it] - meanX) * (ys[it] - meanY) }
     val slope = if (sxx != 0.0) sxy / sxx else 0.0
     val intercept = meanY - slope * meanX
-    return slope * HORIZON_MIN + intercept
+    return (slope * HORIZON_MIN + intercept).takeIf { it in PLAUSIBLE_MGDL }
 }

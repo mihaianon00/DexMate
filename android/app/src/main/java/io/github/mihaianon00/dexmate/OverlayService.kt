@@ -25,7 +25,7 @@ import io.github.mihaianon00.dexmate.core.FetchError
 import io.github.mihaianon00.dexmate.core.FetchResult
 import io.github.mihaianon00.dexmate.core.Level
 import io.github.mihaianon00.dexmate.core.NightscoutClient
-import io.github.mihaianon00.dexmate.core.Poller
+import io.github.mihaianon00.dexmate.core.PollRunner
 import io.github.mihaianon00.dexmate.core.Settings
 import io.github.mihaianon00.dexmate.core.Sgv
 import io.github.mihaianon00.dexmate.core.boxOrigin
@@ -63,7 +63,7 @@ class OverlayService : Service() {
 
     private var boxView: GlucoseBoxView? = null
     private var bannerView: TextView? = null
-    private var pollJob: Job? = null
+    private lateinit var poller: PollRunner
     private var tickJob: Job? = null
     private var bannerJob: Job? = null
 
@@ -81,6 +81,7 @@ class OverlayService : Service() {
         super.onCreate()
         store = SettingsStore(this)
         wm = getSystemService(WindowManager::class.java)
+        poller = PollRunner(scope, fetch = ::fetch, onResult = ::onResult)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -101,11 +102,7 @@ class OverlayService : Service() {
         }
         ensureWindows()
         render()
-        if (pollJob?.isActive != true) {
-            pollJob = scope.launch { Poller(fetch = ::fetch, onResult = ::onResult).run() }
-        } else {
-            scope.launch { onResult(fetch()) }  // settings changed: read again now
-        }
+        poller.restart()  // read now with these settings; a poll still running for the old ones is dropped
         if (tickJob?.isActive != true) {
             tickJob = scope.launch {
                 while (isActive) {

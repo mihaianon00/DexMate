@@ -23,4 +23,10 @@ class PredictionTest {
 
     @Test fun orderDoesNotMatter() =
         assertEquals(130.0, predict15(pts(100.0, 105.0, 110.0, 115.0).reversed())!!, 1e-9)
+
+    @Test fun implausibleLowIsDropped() = assertNull(predict15(pts(100.0, 80.0, 60.0, 45.0)))  // → ~22 mg/dL
+
+    @Test fun implausibleHighIsDropped() = assertNull(predict15(pts(390.0, 410.0, 430.0)))      // → 490 mg/dL
+
+    @Test fun edgeOfPlausibleKept() = assertEquals(450.0, predict15(pts(420.0, 425.0, 430.0, 435.0))!!, 1e-9)
 }
