@@ -162,9 +162,9 @@ logging.info("Logging system initialized successfully")
 logging.info(f"Application support directory: {app_support_dir}")
 
 # Current app version - update this with each release
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 # GitHub API URL for checking latest release
-UPDATE_CHECK_URL = "https://api.github.com/repos/rpimaster/DexMate/releases/latest"
+UPDATE_CHECK_URL = "https://api.github.com/repos/mihaianon00/DexMate/releases/latest"
 
 class GlucoseWidget:
     # Define helper methods first
@@ -1691,7 +1691,7 @@ class GlucoseWidget:
                 PLATFORM_KEYWORDS = {
                     "windows": ["windows", "win", ".exe"],
                     "macos": ["mac", "osx", ".dmg"],
-                    "linux": ["linux", ".deb", ".snap", ".AppImage"]
+                    "linux": ["linux", ".deb", ".snap", ".appimage"]  # names are compared lower-cased
                 }
                 
                 # Find compatible asset
