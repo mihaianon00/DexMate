@@ -1694,15 +1694,17 @@ class GlucoseWidget:
                     "linux": ["linux", ".deb", ".snap", ".appimage"]  # names are compared lower-cased
                 }
                 
-                # Find compatible asset
-                compatible_asset = None
-                for asset in release_info.get("assets", []):
-                    asset_name = asset["name"].lower()
-                    
-                    # Check for platform keywords
-                    if any(kw in asset_name for kw in PLATFORM_KEYWORDS.get(current_platform, [])):
-                        compatible_asset = asset
-                        break
+                # Find compatible assets
+                keywords = PLATFORM_KEYWORDS.get(current_platform, [])
+                compatible = [asset for asset in release_info.get("assets", [])
+                              if any(kw in asset["name"].lower() for kw in keywords)]
+                if current_platform == "linux":
+                    # Offer the kind of package this copy came from: the AppImage
+                    # runtime sets APPIMAGE, everything else gets the .deb.
+                    # GitHub lists assets in no fixed order.
+                    wanted = ".appimage" if os.environ.get("APPIMAGE") else ".deb"
+                    compatible.sort(key=lambda asset: not asset["name"].lower().endswith(wanted))
+                compatible_asset = compatible[0] if compatible else None
                 
                 if not compatible_asset:
                     logging.error(f"No compatible asset found for {current_platform}")

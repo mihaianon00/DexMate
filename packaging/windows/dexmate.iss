@@ -1,6 +1,7 @@
 ; Windows installer for DexMate (Inno Setup 6).
 ; Build: iscc /DAppVersion=2.1.0 /DSourceDir=<repo>\dist\DexMate packaging\windows\dexmate.iss
-; Add /DTestBuild for a side-by-side test installer that never touches a real install.
+; Add /DTestBuild for a side-by-side test installer (own AppId, folder and shortcuts) that never
+; touches a real install. It still uses the same DexMateData folder unless DEXMATE_DATA_PATH is set.
 
 #ifndef AppVersion
   #error Pass /DAppVersion=x.y.z
@@ -47,14 +48,14 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Tasks]
-#ifndef TestBuild
-Name: "startup"; Description: "Start DexMate when I sign in"; GroupDescription: "Start:"
-#endif
+Name: "startup"; Description: "Start {#MyAppName} when I sign in"; GroupDescription: "Start:"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
 ; Files of an older version that the new one no longer ships
 Type: filesandordirs; Name: "{app}\_internal"
+; Inno never removes the shortcut of a task unticked on upgrade: do it here
+Type: files; Name: "{userstartup}\{#MyAppName}.lnk"; Tasks: not startup
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -62,9 +63,7 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\DexMate.exe"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\DexMate.exe"; Tasks: desktopicon
-#ifndef TestBuild
-Name: "{userstartup}\DexMate"; Filename: "{app}\DexMate.exe"; Tasks: startup
-#endif
+Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\DexMate.exe"; Tasks: startup
 
 [Run]
 Filename: "{app}\DexMate.exe"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
