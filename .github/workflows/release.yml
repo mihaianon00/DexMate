@@ -5,6 +5,8 @@ name: Release
 on:
   push:
     tags: ['v*']
+    # pushes to this branch build and test, without a release
+    branches: ['releases']
   workflow_dispatch:
 
 permissions:
