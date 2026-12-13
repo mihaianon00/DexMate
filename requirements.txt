@@ -1,0 +1,6 @@
+requests>=2.31
+pydexcom>=0.5,<0.6
+notify-py>=0.3.43
+cryptography>=42
+packaging>=23
+Pillow>=10

@@ -32,13 +32,15 @@ import os
 import stat
 import requests
 import hashlib
-import numpy as np
-from sklearn.linear_model import LinearRegression
 import time
 import random
 import base64
 import tempfile
 import threading
+import queue
+import re
+from concurrent.futures import ThreadPoolExecutor
+from logging.handlers import RotatingFileHandler
 import webbrowser
 import packaging.version  # For version comparison
 import subprocess
@@ -47,7 +49,21 @@ import shutil
 import platform
 import ctypes
 from PIL import Image
-from sklearn.utils import resample
+from dexmate_view import (CompactView, clamp_to_areas, format_age, format_delta,
+                          format_prediction, format_value, trend_color, value_color)
+
+# How often to ask the server for a new reading. CGM values change every 5 minutes,
+# so polling every second (as before) only froze the UI and hammered the server.
+POLL_INTERVAL_MS = 30_000
+# How often to refresh the "N min ago" text and the clock (local only, no network).
+TIME_LABEL_REFRESH_MS = 5_000
+# A reading older than this turns the age text orange
+STALE_MINUTES = 15
+# (connect, read) timeouts for network calls made on the worker thread
+HTTP_TIMEOUT = (5, 15)
+# Used only when the user never picked a unit in Settings
+DEFAULT_UNIT = "mgdl"
+DEFAULT_TARGET_RANGE_MMOL = (3.9, 12.0)
 
 # Get platform-specific application support directory
 def get_app_support_dir():
@@ -129,12 +145,24 @@ def get_app_support_dir():
 # Initialize application support directory before any usage
 app_support_dir = get_app_support_dir()
 
+# The windowed build has no console, so without a file handler every log line was lost.
+try:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s",
+        handlers=[RotatingFileHandler(os.path.join(app_support_dir, "dexmate.log"),
+                                      maxBytes=512_000, backupCount=1, encoding="utf-8")],
+        force=True,
+    )
+except Exception:
+    pass
+
 # Log that we've successfully initialized logging
 logging.info("Logging system initialized successfully")
 logging.info(f"Application support directory: {app_support_dir}")
 
 # Current app version - update this with each release
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 # GitHub API URL for checking latest release
 UPDATE_CHECK_URL = "https://api.github.com/repos/rpimaster/DexMate/releases/latest"
 
@@ -174,7 +202,11 @@ class GlucoseWidget:
     def __init__(self, root):
         """Initialize the application."""
         self.root = root
-        
+        # Stay hidden until the window is the finished borderless widget at its
+        # saved place: setting the icon would otherwise flash a titled Tk window
+        self._start_hidden = root.state() == "withdrawn"
+        root.withdraw()
+
         # Initialize attributes
         self.opacity = 0.8  # Default opacity value
         # ... other attributes ...
@@ -184,10 +216,26 @@ class GlucoseWidget:
 
         # Initialize attributes early
         self.data_source = "Dexcom"  # Default data source
-        self.unit = "mmol"  # Default unit (initialize early to avoid AttributeError)
+        self.unit = DEFAULT_UNIT  # Default unit (initialize early to avoid AttributeError)
         self.prediction_enabled = True  # Default value for prediction_enabled
         self.prediction_history = []  # Initialize prediction history
         self.max_history = 6  # Use last 6 readings for prediction
+
+        # Background fetching: all network I/O runs on ONE worker thread, results come
+        # back through a queue and are applied on the Tk thread (Tk is not thread-safe).
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dexmate-fetch")
+        self._results = queue.Queue()
+        self._http = requests.Session()  # keep-alive: no new TLS handshake per request
+        self._fetch_in_flight = False
+        self._poll_job = None       # the single pending poll (never more than one loop)
+        self._config_gen = 0        # bumped on login/logout so stale results are dropped
+        self._closing = False
+        self._ns_secret_rejected = False
+        self._dexcom_creds = None
+        self._dexcom_auth_failed = False
+        self.nightscout_url = None
+        self.nightscout_api_secret = None
+        self.region = "us"
 
         # Initialize file paths using helper methods
         self.key_file_path = self.get_file_path('secret.key')
@@ -227,33 +275,30 @@ class GlucoseWidget:
         self.login_window_created = False  # Track whether the login window has been created
 
         self.root.title("DexMate")
-        self.root.geometry("300x270")  # Increased height for prediction label
 
         # Add prediction history before any updates
         logging.info(f"Max history initialized: {self.max_history}")
 
-        self.label = tk.Label(root, text="Glucose Level:")
-        self.label.pack(pady=5)
+        # Compact dark widget (no title bar); everything else lives in its right-click menu
+        self.glucose_value = tk.StringVar(master=root, value="--")  # displayed value text
+        self._status_text = ""          # current problem message (hover tooltip)
+        self._status_warn = False       # True when that problem left no fresh reading
+        self._last_prediction = None    # 15-minute prediction in the display unit
+        self._last_alert_time = None    # time of the reading that last raised an alert
+        self.is_pinned = False
+        self.pin_var = tk.BooleanVar(master=root, value=False)
+        self.view = CompactView(root, [
+            ("Update Now", self.update_labels),
+            ("Settings…", self.open_settings),
+            ("Pin on Top", self.toggle_pin_on_top, self.pin_var),
+            ("Snooze Alerts…", self.snooze_notifications),
+            ("Change Location", self.change_location),
+            None,
+            ("Exit", self.on_close),
+        ], on_moved=self.save_last_position)  # a dragged widget stays put across restarts
 
-        self.glucose_value = tk.StringVar()
-        self.glucose_label = tk.Label(root, textvariable=self.glucose_value, font=("Helvetica", 22))
-        self.glucose_label.pack()
-
-        self.trend_label = tk.Label(root, text="", font=("Helvetica", 22))
-        self.trend_label.pack(pady=5)
-
-        self.time_label = tk.Label(root, text="", font=("Helvetica", 12))
-        self.time_label.pack(pady=5)
-
-        self.delta_label = tk.Label(root, text="", font=("Helvetica", 12))
-        self.delta_label.pack(pady=5)
-
-        # Add prediction label with delta and trend
-        self.prediction_label = tk.Label(root, text="Prediction: --", font=("Helvetica", 12))
-        self.prediction_label.pack(pady=5)
-
-        # Default target range in mmol
-        self.target_range = (3.9, 12.0)
+        # Default target range, in the current unit
+        self.target_range = self.default_target_range(self.unit)
         self.last_reading_time = None  # Initialize last reading time to NONE
         self.dexcom = None  # Initialize dexcom object to None
         self.previous_glucose = None
@@ -265,18 +310,6 @@ class GlucoseWidget:
         self.locations = [self.set_top_left, self.set_bottom_left, self.set_bottom_right, self.set_top_right]
         self.current_location = 0
 
-        # Create a frame for the buttons
-        self.button_frame = tk.Frame(root)
-        self.button_frame.pack(pady=5)  # Add padding around the frame
-
-        # Create a button for changing widget location
-        self.location_button = tk.Button(self.button_frame, text="Change Location", command=self.change_location)
-        self.location_button.pack(side="left", padx=10)  # Pack left with some padding
-
-        # Create a settings button
-        self.settings_button = tk.Button(self.button_frame, text="Settings", command=self.open_settings)
-        self.settings_button.pack(side="left", padx=10)  # Pack left with some padding
-
         # Load saved settings
         self.load_settings()
 
@@ -286,26 +319,27 @@ class GlucoseWidget:
         # Always load prediction history
         self.prediction_history = self.load_history() or []
         logging.info(f"Loaded prediction history: {len(self.prediction_history)} entries")
-        
-        # Only show prediction UI if enabled
-        if self.prediction_enabled:
-            self.prediction_label.pack(pady=5)
-        else:
-            self.prediction_label.pack_forget()
 
         # Check if credentials are already saved, if not, show the login window
         self.check_saved_credentials()
 
-        # Variable to track the pin state
-        self.is_pinned = False
+        # Pin state follows what load_last_position applied to the window
+        self.is_pinned = bool(int(self.root.wm_attributes("-topmost")))
+        self.pin_var.set(self.is_pinned)
+        self.update_time_label()
+        if not self._start_hidden:
+            self.root.update_idletasks()  # final size and place before it shows
+            self.root.deiconify()
 
         # Bind the window close event to save the position
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        # Initial update of labels
-        self.update_labels()
-        self.schedule_update()  # Schedule periodic updates
-        
+        # Start the result pump, the "minutes ago" refresher and the single poll loop.
+        # Nothing here touches the network on the UI thread, so the window shows at once.
+        self.root.after(250, self._drain_results)
+        self.root.after(TIME_LABEL_REFRESH_MS, self._refresh_time_label)
+        self.request_update()
+
         # Check for updates in the background
         self.check_for_updates()
 
@@ -324,6 +358,12 @@ class GlucoseWidget:
                 "Some features may not work properly."
             )
 
+    @staticmethod
+    def default_target_range(unit):
+        """Default target range expressed in `unit` (stored convention is mmol)."""
+        low, high = DEFAULT_TARGET_RANGE_MMOL
+        return (low * 18.0, high * 18.0) if unit == "mgdl" else (low, high)
+
     def convert_target_range(self, min_val, max_val, from_unit, to_unit):
         """Convert target range between units"""
         if from_unit == to_unit:
@@ -340,6 +380,10 @@ class GlucoseWidget:
         try:
             # Save the .ico file in the application support directory
             ico_path = os.path.join(app_support_dir, "dexmate.ico")
+
+            # Reuse the converted icon (this used to run again for every window opened)
+            if os.path.exists(ico_path) and os.path.getmtime(ico_path) >= os.path.getmtime(png_path):
+                return ico_path
 
             # Open PNG and convert to ICO
             img = Image.open(png_path)
@@ -361,7 +405,9 @@ class GlucoseWidget:
                 
             # Create temp BMP file in application support directory
             bmp_path = os.path.join(app_support_dir, "temp_notify_icon.bmp")
-            
+            if os.path.exists(bmp_path) and os.path.getmtime(bmp_path) >= os.path.getmtime(png_path):
+                return bmp_path
+
             # Open PNG and convert to BMP
             img = Image.open(png_path)
             img.save(bmp_path, format='BMP')
@@ -373,9 +419,14 @@ class GlucoseWidget:
             return None
 
     def toggle_pin_on_top(self):
+        """Called from the right-click menu or the Settings button."""
         self.is_pinned = not self.is_pinned
         self.root.wm_attributes("-topmost", self.is_pinned)
-        self.pin_on_top_button.config(text="Unpin" if self.is_pinned else "Pin on Top")
+        self.pin_var.set(self.is_pinned)
+        button = getattr(self, "pin_on_top_button", None)  # only while Settings is open
+        if button is not None and button.winfo_exists():
+            button.config(text="Unpin" if self.is_pinned else "Pin on Top")
+        self._update_settings_file(is_pinned=self.is_pinned)  # kept after a restart
 
     def check_saved_credentials(self):
         """Check saved credentials and authenticate if available."""
@@ -383,7 +434,7 @@ class GlucoseWidget:
         if config:
             self.data_source = config.get("data_source", "")
             self.region = config.get("region", "us")
-            self.unit = config.get("unit", "mmol")
+            self.unit = config.get("unit", DEFAULT_UNIT)
             # ... (rest of existing code) ...
         else:
             self.data_source = ""  # Ensure it's empty if no config
@@ -405,7 +456,7 @@ class GlucoseWidget:
         elif self.data_source == "Nightscout":
             credentials = all_credentials.get("Nightscout", {})
             if credentials.get("url"):
-                self.nightscout_url = credentials["url"]
+                self.nightscout_url = credentials["url"].strip().rstrip("/")
                 self.nightscout_api_secret = credentials.get("api_secret")
             else:
                 self.show_login_window()
@@ -528,8 +579,8 @@ class GlucoseWidget:
                 max_value = settings.get("max_value")
                 opacity = settings.get("opacity", 0.8)
                 self.prediction_enabled = settings.get("prediction_enabled", True)
-                self.unit = settings.get("unit", "mmol")
-                
+                self.unit = settings.get("unit", DEFAULT_UNIT)
+
                 # Convert target range to current unit if needed
                 if min_value is not None and max_value is not None:
                     if self.unit == "mgdl":
@@ -537,6 +588,10 @@ class GlucoseWidget:
                         self.target_range = (min_value * 18.0, max_value * 18.0)
                     else:
                         self.target_range = (min_value, max_value)
+                else:
+                    # No saved range: the default must follow the unit, or 3.9-12.0
+                    # would be read as mg/dL and every reading would alarm "high"
+                    self.target_range = self.default_target_range(self.unit)
                 if opacity is not None:
                     self.opacity = opacity
                     self.root.attributes('-alpha', self.opacity)
@@ -574,19 +629,17 @@ class GlucoseWidget:
             self.prediction_history = self.prediction_history[-self.max_history:]
 
     def authenticate_dexcom(self, username, password):
-        """Authenticate with Dexcom and initialize session."""
-        try:
-            self.dexcom = Dexcom(username=username, password=password, region=self.region)
-            self.connection_retries = 0  # Reset retry counter on success
-            self.update_labels()
-            self.schedule_update()
-            
-            # Schedule first update immediately
-            self.root.after(100, self.update_labels)
-            
-        except Exception as e:
-            logging.error(f"Dexcom authentication failed: {e}")
-            messagebox.showerror("Authentication Error", "Failed to authenticate with Dexcom. Please check your credentials.")
+        """Remember Dexcom credentials; the login itself runs on the worker thread.
+
+        The Dexcom() constructor performs a network login, which used to freeze the
+        window at startup. A failed login is reported back through _drain_results.
+        """
+        self._dexcom_creds = (username, password, self.region)
+        self._dexcom_auth_failed = False
+        self.dexcom = None
+        self.connection_retries = 0
+        self._config_gen += 1
+        self.request_update()
 
     def login(self):
         if isinstance(self.username_entry, tk.Entry) and isinstance(self.password_entry, tk.Entry):
@@ -744,9 +797,13 @@ class GlucoseWidget:
             # Reset session variables
             self.data_source = ""
             self.dexcom = None
+            self._dexcom_creds = None
             self.nightscout_url = None
             self.nightscout_api_secret = None
+            self._ns_secret_rejected = False
+            self._config_gen += 1  # drop any reading still in flight
             self.previous_glucose = None
+            self._set_status("")
 
             # Reset UI immediately
             self.reset_ui_after_logout()
@@ -761,14 +818,12 @@ class GlucoseWidget:
     def reset_ui_after_logout(self):
         """Reset UI elements to default state after logout."""
         self.glucose_value.set("--")
-        self.trend_label.configure(text="")
-        self.time_label.configure(text="")
-        self.delta_label.configure(text="")
-        self.prediction_label.configure(text="Prediction: --")
-        self.glucose_label.configure(fg="black")
+        self.view.clear()
         self.last_reading_time = None
         self.previous_glucose = None
+        self._last_prediction = None
         self.prediction_history = []
+        self.update_time_label()
 
     def secure_cleanup(self):
         """Securely wipe sensitive data from memory on exit"""
@@ -840,25 +895,26 @@ class GlucoseWidget:
                 self.target_range = (new_min, new_max)
                 self.opacity = new_opacity
                 self.root.attributes('-alpha', self.opacity)  # Apply the new opacity
-                self.is_pinned = self.root.wm_attributes("-topmost")
-                
-                # Update prediction enabled state
-                prediction_was_enabled = self.prediction_enabled
+                self.is_pinned = bool(int(self.root.wm_attributes("-topmost")))
+
+                # Update prediction enabled state (history is kept when disabling)
                 self.prediction_enabled = self.prediction_var.get()
-                
-                # Don't clear history when disabling predictions
-                # Just show/hide the UI element
-                if self.prediction_enabled:
-                    self.prediction_label.pack(pady=5)
-                    self.prediction_label.config(text="Prediction: --")
-                else:
-                    self.prediction_label.pack_forget()
-                
+                if not self.prediction_enabled:
+                    self._last_prediction = None  # never bring back a stale forecast later
+
                 # Handle unit change
                 new_unit = self.unit_var.get()
-                if new_unit != self.unit:
+                unit_changed = new_unit != self.unit
+                if unit_changed:
                     self.unit = new_unit
                     self.prediction_history = []  # Clear prediction history on unit change
+                    # Values on screen are in the old unit: blank them and redraw from
+                    # a fresh reading (never show a number in the wrong unit)
+                    self.last_reading_time = None
+                    self.previous_glucose = None
+                    self._last_prediction = None
+                    self.glucose_value.set("--")
+                    self.view.clear()
                     logging.info("Unit changed - cleared prediction history")
 
                 # Save to config
@@ -883,50 +939,145 @@ class GlucoseWidget:
                 with open(self.settings_file_path, 'w') as settings_file:
                     json.dump(config, settings_file)
                 self.set_file_permissions(self.settings_file_path)
-                
-                # Show or hide prediction label based on new setting
-                if self.prediction_enabled:
-                    self.prediction_label.pack(pady=5)
-                    self.prediction_label.config(text="Prediction: --")
-                else:
-                    self.prediction_label.pack_forget()
-                
+
+                # Redraw the right column for the new prediction setting
+                self._refresh_side()
+                self.update_time_label()
+                if unit_changed:
+                    self.request_update()
+
                 self.settings_window.destroy()
             else:
                 messagebox.showerror("Invalid Range or Opacity", "Ensure minimum value is less than maximum value and opacity is between 0.0 and 1.0.")
         except ValueError:
             messagebox.showerror("Invalid Input", "Please enter valid numbers for the target range and opacity.")
 
+    # ------------------------------------------------------------------ polling
     def update_labels(self):
-        """Update labels with current glucose and prediction data."""
+        """Fetch a fresh reading now without blocking the window ("Update Now")."""
+        self.request_update()
+
+    def schedule_update(self):
+        self.request_update()
+
+    def request_update(self):
+        """(Re)start the single poll loop and fetch right away.
+
+        Previously every caller started its own after(1000) chain, so loops piled up
+        (2 at startup, +2 per login, +1 per "Update Now", +1 per Dexcom retry), and each
+        loop made a blocking HTTP request on the Tk thread every second.
+        """
+        if self._closing:
+            return
+        if self._poll_job is not None:
+            try:
+                self.root.after_cancel(self._poll_job)
+            except tk.TclError:
+                pass
+        self._poll_job = self.root.after(0, self._poll)
+
+    def _poll(self):
+        """Hand one fetch to the worker thread, then schedule the next poll."""
+        self._poll_job = self.root.after(POLL_INTERVAL_MS, self._poll)
+        if self._fetch_in_flight or not self.data_source:
+            return
+        source = self.data_source
+        if source == "Nightscout" and not self.nightscout_url:
+            return
+        if source == "Dexcom" and (not self._dexcom_creds or self._dexcom_auth_failed):
+            return
+        self._fetch_in_flight = True
+        future = self._executor.submit(
+            self._fetch_reading, self._config_gen, source,
+            self.nightscout_url, self.nightscout_api_secret, self._dexcom_creds)
+        future.add_done_callback(self._results.put)
+
+    def _fetch_reading(self, gen, source, ns_url, ns_secret, dexcom_creds):
+        """Worker thread: network only, never touches Tk widgets."""
         try:
-            # Skip updates if no data source is set
-            if not self.data_source:
-                return
-            
+            if source == "Nightscout":
+                bg, status = self.get_nightscout_reading(ns_url, ns_secret)
+                return gen, bg, status, False
+            if source == "Dexcom":
+                return (gen,) + self._get_dexcom_reading(dexcom_creds)
+        except requests.exceptions.RequestException as e:
+            logging.warning(f"{source} unreachable: {type(e).__name__}")
+            return gen, None, f"{source} unreachable – retrying", False
+        except Exception as e:
+            logging.error(f"{source} fetch failed: {type(e).__name__}")
+            return gen, None, f"{source} error – retrying", False
+        return gen, None, "", False
+
+    def _get_dexcom_reading(self, creds):
+        """Worker thread: log in if needed, then read the current Dexcom value."""
+        username, password, region = creds
+        try:
+            if self.dexcom is None:
+                self.dexcom = Dexcom(username=username, password=password, region=region)
+            bg = self.dexcom.get_current_glucose_reading()
+            self.connection_retries = 0
+            return bg, ("" if bg is not None else "No recent Dexcom reading"), False
+        except requests.exceptions.RequestException:
+            raise
+        except Exception as e:
+            kind = type(e).__name__
+            self.dexcom = None  # log in again on the next poll
+            if kind in ("AccountError", "ArgumentError"):
+                logging.error(f"Dexcom authentication failed: {kind}")
+                return None, "Dexcom login failed – check your credentials", True
+            logging.warning(f"Dexcom fetch failed: {kind}")
+            return None, "Dexcom unavailable – retrying", False
+
+    def _drain_results(self):
+        """Tk thread: apply readings delivered by the worker."""
+        try:
+            while True:
+                future = self._results.get_nowait()
+                self._fetch_in_flight = False
+                if future.cancelled():
+                    continue
+                gen, bg, status, auth_failed = future.result()
+                if gen != self._config_gen:  # settings changed while fetching
+                    self.request_update()
+                    continue
+                # A note that came with a reading (e.g. wrong secret, public read) is not a warning
+                self._set_status(status, warn=bg is None)
+                if auth_failed and not self._dexcom_auth_failed:
+                    self._dexcom_auth_failed = True  # stop polling until a new login
+                    messagebox.showerror("Authentication Error",
+                                         "Failed to authenticate with Dexcom. Please check your credentials.")
+                if bg is not None:
+                    self._apply_reading(bg)
+        except queue.Empty:
+            pass
+        except Exception as e:
+            logging.error(f"Error applying reading: {e}", exc_info=True)
+        finally:
+            if not self._closing:
+                self.root.after(250, self._drain_results)
+
+    def _set_status(self, text, warn=True):
+        """The message goes to the hover tooltip; with warn (no fresh reading
+        came with it) the age text also turns orange."""
+        self._status_text = text or ""
+        self._status_warn = bool(warn and self._status_text)
+        self.view.set_status(self._status_text)
+        self.update_time_label()
+
+    def _refresh_time_label(self):
+        """Keep "N minutes ago" current between polls (no network)."""
+        if self._closing:
+            return
+        self.update_time_label()
+        self.root.after(TIME_LABEL_REFRESH_MS, self._refresh_time_label)
+
+    def _apply_reading(self, bg):
+        """Tk thread: show one reading (display logic unchanged from update_labels)."""
+        try:
             glucose_value = None
-            bg = None
             color = "black"
 
             try:
-                if self.data_source == "Dexcom" and self.dexcom:
-                    # Add retry logic for connection issues
-                    try:
-                        bg = self.dexcom.get_current_glucose_reading()
-                        self.connection_retries = 0  # Reset on success
-                    except (requests.exceptions.ConnectionError, requests.exceptions.RequestException) as e:
-                        self.connection_retries += 1
-                        if self.connection_retries <= self.max_retries:
-                            logging.warning(f"Connection error (retry {self.connection_retries}/{self.max_retries}): {e}")
-                            time.sleep(2)  # Wait before retrying
-                            return self.update_labels()  # Retry immediately
-                        else:
-                            logging.error(f"Max connection retries reached: {e}")
-                            self.connection_retries = 0
-                            raise
-                elif self.data_source == "Nightscout" and self.nightscout_url:
-                    bg = self.get_nightscout_reading()
-
                 if bg is not None:
                     # Use correct attributes based on unit setting
                     if self.unit == "mgdl":
@@ -944,80 +1095,70 @@ class GlucoseWidget:
 
                     # Only process if we have a new reading (>= 60 seconds since last)
                     if self.last_reading_time is None or (bg_datetime - self.last_reading_time).total_seconds() >= 60:
-                        # Calculate delta only when we have a new reading
-                        delta_value = 0.0  # Initialize with default value
+                        # Change since the previous reading; for the very first one use
+                        # the server's own delta (Nightscout, mg/dL) when it has one
+                        delta_value = None
                         if self.previous_glucose is not None:
                             delta_value = glucose_value - self.previous_glucose
-
-                        # Format delta to one decimal point - safely
-                        try:
-                            delta_text = f"{delta_value:.1f}"
-                        except (TypeError, ValueError):
-                            delta_text = "N/A"
-                        self.delta_label.configure(text=f"Delta: {delta_text}")
+                        elif getattr(bg, "delta", None) is not None:
+                            delta_value = bg.delta if self.unit == "mgdl" else bg.delta / 18.0
                         self.previous_glucose = glucose_value  # Update previous glucose value
 
-                        # Format glucose value to one decimal point
-                        self.glucose_value.set(f"{glucose_value:.1f}")
+                        # Alerts outside the target range (native units): one per reading,
+                        # also when the same reading comes again after a unit change
+                        out_of_range = glucose_value < self.target_range[0] or glucose_value > self.target_range[1]
+                        if out_of_range and bg_datetime != self._last_alert_time:
+                            self._last_alert_time = bg_datetime
+                            self.trigger_notification(glucose_value)
 
-                        # Check against target range using native units
-                        if self.target_range[0] <= glucose_value <= self.target_range[1]:
-                            color = "green"
-                        elif glucose_value < self.target_range[0]:
-                            color = "red"
-                            self.trigger_notification(glucose_value)  # Trigger low glucose notification
-                        elif glucose_value > self.target_range[1]:
-                            color = "orange"
-                            self.trigger_notification(glucose_value)  # Trigger high glucose notification
-                        self.glucose_label.configure(fg=color)
+                        trend_description = getattr(bg, "trend_description", None)
+                        trend_arrow = self.get_trend_arrow(trend_description) if trend_description else "?"
 
-                        if hasattr(bg, 'trend_description') and bg.trend_description is not None:
-                            trend_arrow = self.get_trend_arrow(bg.trend_description)
-                            self.trend_label.configure(text=trend_arrow)
-                        else:
-                            self.trend_label.configure(text="Trend N/A")
+                        self.glucose_value.set(format_value(glucose_value, self.unit))
+                        self.view.show_reading(
+                            self.glucose_value.get(),
+                            value_color(glucose_value, *self.target_range),
+                            trend_arrow, trend_color(trend_arrow),
+                            format_delta(delta_value, self.unit))
 
                         # Only update prediction history if prediction is enabled
                         if self.prediction_enabled:
                             self.update_prediction_history(bg_datetime, glucose_value)
+                            self._last_prediction = self.predict_glucose()[0]
 
-                        # Handle predictions
-                        if self.prediction_enabled:
-                            prediction_result = self.predict_glucose()
-                            if prediction_result[0] is not None:  # Check if prediction is available
-                                prediction_value, delta, trend, confidence = prediction_result
-                                
-                                # Format prediction with delta and trend
-                                prediction_text = f"Prediction (15min): {prediction_value:.1f} ({delta:+.1f} {trend})"
-                                if confidence < 90:  # Show confidence if below 90%
-                                    prediction_text += f" [{confidence}%]"
-                                self.prediction_label.config(text=prediction_text)
-                            else:
-                                self.prediction_label.config(text="Prediction: --")
-                
                         # Update last reading time after processing
                         self.last_reading_time = bg_datetime
-                    
+                        self._refresh_side()
+
                     # Always update time label
                     self.update_time_label()
 
             except AttributeError as e:
-                logging.error(f"Dexcom object not initialized or missing attribute: {e}")
+                logging.error(f"Reading is missing an attribute: {e}")
             except Exception as e:
                 logging.error(f"Error updating labels: {e}")
 
         except Exception as e:
-            logging.error(f"Error in update_labels: {e}")
-        finally:
-            # Schedule next update regardless of errors
-            self.root.after(1000, self.update_labels)
+            logging.error(f"Error in _apply_reading: {e}")
 
     def update_time_label(self):
-        if self.last_reading_time is not None:
-            current_time = datetime.datetime.now()
-            time_diff = current_time - self.last_reading_time
-            minutes_diff = int(time_diff.total_seconds() // 60)
-            self.time_label.configure(text=f"{minutes_diff} minutes ago")
+        """Top row: age of the reading (orange when stale or on a problem) and the clock."""
+        now = datetime.datetime.now()
+        self.view.set_clock(now.strftime("%H:%M"))
+        warn = self._status_warn
+        if self.last_reading_time is None:
+            self.view.set_age(format_age(None), warn)
+            return
+        minutes = int((now - self.last_reading_time).total_seconds() // 60)
+        self.view.set_age(format_age(minutes), warn or minutes > STALE_MINUTES)
+
+    def _refresh_side(self):
+        """Right column: 15-minute prediction (if enabled) and the reading time."""
+        if self.last_reading_time is None:
+            self.view.show_side("", "")
+            return
+        prediction = format_prediction(self._last_prediction, self.unit) if self.prediction_enabled else ""
+        self.view.show_side(prediction, "at " + self.last_reading_time.strftime("%H:%M"))
 
     def get_trend_arrow(self, trend_description):
         arrows = {
@@ -1085,8 +1226,10 @@ class GlucoseWidget:
             
             if icon_path and os.path.exists(icon_path):
                 notification.icon = icon_path
-                
-            notification.send()
+
+            # block=False: on Windows notify-py shells out to PowerShell, which used to
+            # freeze the window for a second or two on every high/low alert
+            notification.send(block=False)
             logging.info("Notification sent successfully")
         except Exception as e:
             logging.error(f"Notification failed: {e}")
@@ -1095,7 +1238,7 @@ class GlucoseWidget:
                 notification = Notify()
                 notification.title = title
                 notification.message = message
-                notification.send()
+                notification.send(block=False)
                 logging.info("Fallback notification sent successfully")
             except Exception as fallback_error:
                 logging.error(f"Fallback notification also failed: {fallback_error}")
@@ -1156,13 +1299,11 @@ class GlucoseWidget:
         self.root.destroy()
 
     def change_location(self):
-        """Cycle through predefined window positions."""
+        """Cycle through predefined window positions (the new place is remembered)."""
         self.current_location = (self.current_location + 1) % len(self.locations)
         self.locations[self.current_location]()  # Call the next position method
         logging.info(f"Window moved to position: {self.current_location}")
-
-    def schedule_update(self):
-        self.root.after(1000, self.update_labels)
+        self.save_last_position()
 
     def load_config(self):
         try:
@@ -1183,22 +1324,47 @@ class GlucoseWidget:
         except Exception as e:
             logging.error(f"Error saving config: {e}")
 
-    def get_nightscout_reading(self):
-        """Fetch the latest glucose reading from Nightscout."""
+    def get_nightscout_reading(self, url=None, api_secret=None):
+        """Fetch the latest glucose reading from Nightscout.
+
+        Runs on the worker thread. Returns (reading or None, status text for the UI).
+        Network errors propagate to _fetch_reading, which reports them.
+        """
+        url = (url or self.nightscout_url or "").strip().rstrip("/")
+        api_secret = (api_secret if api_secret is not None else self.nightscout_api_secret) or ""
+        api_secret = api_secret.strip()
+
+        # sgv.json only returns sensor readings (entries.json can also return
+        # calibration records without "sgv", which showed up as 0 = false low alarm)
+        endpoint = f"{url}/api/v1/entries/sgv.json"
+        params = {"count": 2}
+        headers = {}
+        if api_secret and not self._ns_secret_rejected:
+            if re.fullmatch(r".+-[0-9a-f]{16}", api_secret):
+                params["token"] = api_secret  # an access token, not the API_SECRET
+            else:
+                headers["api-secret"] = hashlib.sha1(api_secret.encode()).hexdigest()
+
+        response = self._http.get(endpoint, params=params, headers=headers, timeout=HTTP_TIMEOUT)
+        if response.status_code == 401 and (headers or "token" in params):
+            # Nightscout rejects a wrong secret even on a site that anyone may read
+            # (AUTH_DEFAULT_ROLES=readable): try again without it before giving up.
+            response = self._http.get(endpoint, params={"count": 2}, timeout=HTTP_TIMEOUT)
+            if response.ok:
+                self._ns_secret_rejected = True
+                logging.warning("Nightscout rejected the saved API secret; using public read access")
+
+        if response.status_code == 401:
+            return None, "Nightscout: access denied – check the API secret"
+        if not response.ok:
+            logging.warning(f"Nightscout HTTP {response.status_code}")
+            return None, f"Nightscout error (HTTP {response.status_code})"
+
+        status = "Saved API secret is wrong – reading as public site" if self._ns_secret_rejected else ""
         try:
-            endpoint = f"{self.nightscout_url}/api/v1/entries.json?count=2"  # Fetch the last two entries
-            headers = {}
-
-            if self.nightscout_api_secret:
-                hashed_secret = hashlib.sha1(self.nightscout_api_secret.encode()).hexdigest()
-                headers["api-secret"] = hashed_secret
-
-            response = requests.get(endpoint, headers=headers, timeout=10)
-            response.raise_for_status()
-
             entries = response.json()
             if not entries or len(entries) < 2:
-                return None
+                return None, "Nightscout: no recent readings"
 
             latest_entry = entries[0]
             previous_entry = entries[1]
@@ -1231,11 +1397,12 @@ class GlucoseWidget:
             }
             reading.trend_description = direction_map.get(latest_entry.get("direction", "NOT COMPUTABLE"), "unable to determine trend")
 
-            return reading
+            return reading, status
 
-        except Exception as e:
-            logging.error(f"Nightscout error: {str(e)}")
-            return None
+        except (ValueError, KeyError, TypeError) as e:
+            # Log only the error type: messages can contain the site URL / token
+            logging.error(f"Unexpected Nightscout response: {type(e).__name__}")
+            return None, "Nightscout: unexpected response"
 
     def toggle_data_source_fields(self):
         # Clear existing fields
@@ -1275,7 +1442,8 @@ class GlucoseWidget:
 
     def save_data_source_config(self):
         """Save configuration for the selected data source."""
-        config = {}
+        # Keep unit / target range / opacity / position: starting from {} wiped them
+        config = self.load_config() or {}
         data_source = self.source_var.get()
         config["data_source"] = data_source
 
@@ -1295,13 +1463,10 @@ class GlucoseWidget:
             })
             config["region"] = region
             self.region = region
-            self.authenticate_dexcom(username, password)
-            
-            # Trigger immediate update
-            self.root.after(100, self.update_labels)
+            self.authenticate_dexcom(username, password)  # non-blocking, polls right away
 
         elif data_source == "Nightscout":
-            url = self.ns_url_entry.get().strip()
+            url = self.ns_url_entry.get().strip().rstrip("/")
             if not url:
                 messagebox.showerror("Input Error", "Nightscout URL is required")
                 return
@@ -1319,23 +1484,22 @@ class GlucoseWidget:
             })
             self.nightscout_url = url
             self.nightscout_api_secret = api_secret
-            
-            # Trigger immediate update
-            self.root.after(100, self.update_labels)
+            self._ns_secret_rejected = False  # give the new secret a chance
+            self._config_gen += 1
 
         # Save NON-SENSITIVE config only
         self.save_config(config)
-        
+
         # Update the current data source immediately
         self.data_source = data_source
         logging.info(f"Data source set to: {data_source}")
-        
+
         self.login_window.destroy()
         self.login_window_created = False
         logging.info("Login window closed")
-        
-        # Trigger immediate update
-        self.root.after(100, self.update_labels)
+
+        # Fetch right away (restarts the one poll loop instead of adding new ones)
+        self.request_update()
 
     def update_prediction_history(self, timestamp, glucose):
         """Maintain a history of recent glucose readings for prediction"""
@@ -1384,7 +1548,8 @@ class GlucoseWidget:
                 return None, None, None, None
                 
             timestamps, glucose_vals = zip(*segment)
-            
+            glucose_vals = [float(g) for g in glucose_vals]
+
             # Log segment being used
             segment_str = ", ".join(
                 f"{t.strftime('%H:%M')}:{g:.1f}mg/dL" 
@@ -1396,21 +1561,22 @@ class GlucoseWidget:
             base_time = timestamps[-1]  # Most recent reading
             time_deltas = [(t - base_time).total_seconds() / 60 for t in timestamps]
             
-            # Prepare data for regression
-            X = np.array(time_deltas).reshape(-1, 1)
-            y = np.array(glucose_vals)
-            
-            # Fit linear regression model
-            model = LinearRegression()
-            model.fit(X, y)
-            
+            # Ordinary least-squares line (identical result to sklearn's LinearRegression
+            # for 3-12 points, without bundling ~170 MB of scikit-learn + SciPy)
+            n = len(time_deltas)
+            mean_x = sum(time_deltas) / n
+            mean_y = sum(glucose_vals) / n
+            sxx = sum((x - mean_x) ** 2 for x in time_deltas)
+            sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(time_deltas, glucose_vals))
+            slope = sxy / sxx if sxx else 0.0  # mg/dL per minute
+            intercept = mean_y - slope * mean_x
+
             # Predict 15 minutes from last reading
-            prediction_mgdl = model.predict([[15]])[0]
-            
+            prediction_mgdl = slope * 15 + intercept
+
             # Calculate trend and confidence
             last_glucose = glucose_vals[-1]
             delta_mgdl = prediction_mgdl - last_glucose
-            slope = model.coef_[0]  # mg/dL per minute
             
             # Convert slope to mmol/min for consistent trend thresholds
             slope_mmol = slope / 18.0
@@ -1423,7 +1589,9 @@ class GlucoseWidget:
             else: trend = "→"
             
             # Calculate confidence (R² + time span factor)
-            r2 = max(0, model.score(X, y))
+            ss_tot = sum((y - mean_y) ** 2 for y in glucose_vals)
+            ss_res = sum((y - (slope * x + intercept)) ** 2 for x, y in zip(time_deltas, glucose_vals))
+            r2 = max(0, 1 - ss_res / ss_tot) if ss_tot else (1.0 if ss_res == 0 else 0.0)
             time_span = (timestamps[-1] - timestamps[0]).total_seconds() / 60
             confidence = int((r2 * 0.7 + min(1, time_span/30) * 0.3) * 100)
             
@@ -1702,9 +1870,10 @@ class GlucoseWidget:
                 continue
             
             try:
-                # Try to open in append mode to check lock
-                with open(file_path, 'a') as f:
-                    f.write("\n")
+                # Opening for append is enough to detect a lock; the old version also
+                # wrote a newline into credentials/settings/history on every Settings open
+                with open(file_path, 'a'):
+                    pass
                 logging.info(f"File {os.path.basename(file_path)} is NOT locked")
             except IOError as e:
                 logging.warning(f"File {os.path.basename(file_path)} is LOCKED: {e}")
@@ -1756,38 +1925,57 @@ class GlucoseWidget:
             logging.critical(f"Fallback write failed: {e}")
             return False
     def save_last_position(self):
-        """Save the last window position to the settings file."""
+        """Save the window position (after a drag, Change Location or Exit) and the pin state."""
         try:
-            # Get the current window position
+            self.root.update_idletasks()  # apply a move that is still pending
             position = {
                 "x": self.root.winfo_x(),
                 "y": self.root.winfo_y(),
                 "is_pinned": self.is_pinned
             }
-            
-            # Load existing settings or create a new dictionary
-            settings = self.load_settings() or {}
-            settings["last_position"] = position
-            
-            # Save settings to file
-            self.safe_write_json(self.settings_file_path, settings)
-            logging.info("Window position saved successfully")
+            if self._update_settings_file(last_position=position, is_pinned=self.is_pinned):
+                logging.info("Window position saved successfully")
         except Exception as e:
             logging.error(f"Error saving window position: {e}")
 
-    def load_last_position(self):
-        """Load the last saved window position with fallbacks."""
+    def _update_settings_file(self, **changes):
+        """Merge changes into settings.json (atomic write) without re-applying the file
+        to the app. A file that exists but cannot be read is left untouched, so a passing
+        read error can never wipe the user's other settings."""
         try:
-            # Try to load position from settings
-            settings = self.load_settings()
-            if settings and "last_position" in settings:
-                pos = settings["last_position"]
-                if isinstance(pos, dict) and "x" in pos and "y" in pos:
-                    self.root.geometry(f"+{pos['x']}+{pos['y']}")
-                    self.is_pinned = settings.get("is_pinned", False)
-                    self.root.wm_attributes("-topmost", self.is_pinned)
-                    return
-            
+            path = self.settings_file_path
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                with open(path, "r") as settings_file:
+                    settings = json.load(settings_file)
+                if not isinstance(settings, dict):
+                    raise ValueError("settings.json does not hold an object")
+            else:
+                settings = {}
+            settings.update(changes)
+            return bool(self.safe_write_json(path, settings))
+        except Exception as e:
+            logging.error(f"Could not update settings ({', '.join(changes)}): {type(e).__name__}")
+            return False
+
+    def load_last_position(self):
+        """Restore the pin state and the last window position (kept on a real screen)."""
+        try:
+            settings = self.load_settings() or {}
+            # The pin is stored on its own: the menu can change it at any time
+            self.is_pinned = bool(settings.get("is_pinned", False))
+            self.root.wm_attributes("-topmost", self.is_pinned)
+            pos = settings.get("last_position")
+            if isinstance(pos, dict) and "x" in pos and "y" in pos:
+                # Without a title bar a widget left off-screen (monitor unplugged or
+                # rearranged) could never be grabbed again: put it on the nearest
+                # monitor, inside its work area (clear of the taskbar)
+                self.root.update_idletasks()
+                x, y = clamp_to_areas(int(pos["x"]), int(pos["y"]),
+                                      self.root.winfo_reqwidth(), self.root.winfo_reqheight(),
+                                      self.get_monitor_work_areas())
+                self.root.geometry(f"+{x}+{y}")
+                return
+
             # Fallback to default position
             self.set_top_left()
         except Exception as e:
@@ -1796,6 +1984,14 @@ class GlucoseWidget:
 
     def on_close(self):
         """Handle window close event safely."""
+        try:
+            # Stop polling; never wait for a request that is still in flight
+            self._closing = True
+            if self._poll_job is not None:
+                self.root.after_cancel(self._poll_job)
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception as e:
+            logging.error(f"Error stopping background work: {e}")
         try:
             # Save the last window position
             self.save_last_position()
@@ -1849,6 +2045,39 @@ class GlucoseWidget:
         except Exception as e:
             logging.error(f"Error setting window icon: {e}")
 
+    def get_monitor_work_areas(self):
+        """(left, top, width, height) of every monitor's work area (without the taskbar)."""
+        areas = []
+        if platform.system() == "Windows":
+            try:
+                from ctypes import wintypes
+                user32 = ctypes.WinDLL("user32")  # private instance: argtypes do not leak
+
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+                enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                                               ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+                user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+                user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT),
+                                                       enum_proc, wintypes.LPARAM]
+
+                def collect(monitor, hdc, rect, data):
+                    info = MONITORINFO()
+                    info.cbSize = ctypes.sizeof(MONITORINFO)
+                    if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                        work = info.rcWork
+                        areas.append((work.left, work.top, work.right - work.left, work.bottom - work.top))
+                    return True
+
+                callback = enum_proc(collect)  # keep a reference while Windows calls it
+                user32.EnumDisplayMonitors(None, None, callback, 0)
+            except Exception as e:
+                logging.error(f"Could not list monitors: {type(e).__name__}")
+        areas = [a for a in areas if a[2] > 0 and a[3] > 0]
+        return areas or [tuple(self.get_work_area())]
+
     def get_work_area(self):
         if platform.system() == "Windows":
             try:
@@ -1873,37 +2102,6 @@ class GlucoseWidget:
         else:
             # For macOS/Linux, use screen dimensions (most window managers handle this automatically)
             return (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
-
-    def load_prediction_model(self):
-        """Load previously trained model parameters."""
-        model_path = self.get_file_path('prediction_model.json')
-        try:
-            if os.path.exists(model_path):
-                with open(model_path, 'r') as f:
-                    model_data = json.load(f)
-                    self.model.coef_ = np.array(model_data['coef'])
-                    self.model.intercept_ = model_data['intercept']
-                    logging.info(f"Loaded trained model from {model_data['last_trained']}")
-        except Exception as e:
-            logging.error(f"Error loading model: {e}")
-
-    def update_prediction_model(self, actual_value):
-        """Update model with actual glucose value for continuous learning."""
-        if self.last_prediction and self.prediction_history:
-            try:
-                # Get features used in last prediction
-                X = self.last_prediction_features
-                y = actual_value
-                
-                # Update model with new data point
-                self.model.partial_fit(X, np.array([y]))
-                
-                # Save updated model
-                self.save_prediction_model()
-                logging.info("Model updated successfully")
-            except Exception as e:
-                logging.error(f"Model update failed: {e}")
-        logging.info("Securely cleaned memory")
 
     def verify_directory_permissions(self):
         """Check and fix directory permissions."""
