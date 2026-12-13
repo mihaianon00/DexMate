@@ -51,7 +51,7 @@ class SettingsActivity : Activity() {
         findViewById<View>(R.id.save).setOnClickListener { save() }
         findViewById<View>(R.id.snooze).setOnClickListener { chooseSnooze() }
         findViewById<View>(R.id.url).requestFocus()
-        if (settings.url != null) startOverlay(this)
+        startOverlay(this)
     }
 
     override fun onResume() {

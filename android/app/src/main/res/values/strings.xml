@@ -37,4 +37,13 @@
     <string name="snooze_cancel">Fără amânare</string>
     <string name="snooze_until">Alerte amânate până la %s</string>
     <string name="permission_missing">Lipsește permisiunea de afișare peste alte aplicații. De pe laptop: adb shell appops set io.github.mihaianon00.dexmate SYSTEM_ALERT_WINDOW allow</string>
+    <string name="status_last">Ultima citire: %1$s la %2$s</string>
+    <string name="status_secret_wrong">Cheia API e greșită – citesc ca site public</string>
+    <string name="status_denied">Nightscout: acces refuzat – verifică cheia API</string>
+    <string name="status_http">Eroare Nightscout (HTTP %d)</string>
+    <string name="status_no_readings">Nightscout: nicio citire recentă</string>
+    <string name="status_bad_response">Nightscout: răspuns neașteptat</string>
+    <string name="status_network">Fără conexiune – reîncerc</string>
+    <string name="status_insecure">Adresa trebuie să înceapă cu https://</string>
+    <string name="status_no_url">Introdu adresa Nightscout</string>
 </resources>
