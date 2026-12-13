@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">DexMate</string>
+    <string name="age_now">acum</string>
+    <string name="age_min">acum %d min</string>
+    <string name="at_time">la %s</string>
+    <string name="prediction">15′: %s</string>
+    <string name="prediction_none">15′: –</string>
 </resources>
